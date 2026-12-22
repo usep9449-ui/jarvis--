@@ -17,6 +17,17 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.animation.ValueAnimator
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -65,6 +76,8 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
     private var brain: Brain? = null
     @Volatile private var busy = false
 
+    private var orb: OrbView? = null
+
     private val hindi get() = Prefs.lang(this).startsWith("hi")
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -94,6 +107,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
         intent?.getStringExtra(EXTRA_CMD)?.let { cmd ->
             busy = true
             stopWake()
+            showOrb()
             handle(cmd)
         }
         return START_STICKY
@@ -101,6 +115,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         running = false
+        hideOrb()
         stopWake()
         stt?.destroy()
         if (::tts.isInitialized) tts.shutdown()
@@ -141,6 +156,35 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun log(s: String) = JarvisLog.add(s)
 
+    // ---------- on-screen animation ----------
+
+    private fun showOrb() {
+        if (orb != null || !Settings.canDrawOverlays(this)) return
+        val size = (180 * resources.displayMetrics.density).toInt()
+        val lp = WindowManager.LayoutParams(
+            size, size,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        lp.y = size / 3
+        lp.alpha = 0.8f // higher values block touches on Android 12+
+        try {
+            val v = OrbView(this)
+            getSystemService(WindowManager::class.java).addView(v, lp)
+            orb = v
+        } catch (e: Exception) {
+            log("Animation failed: ${e.message}")
+        }
+    }
+
+    private fun hideOrb() {
+        val v = orb ?: return
+        orb = null
+        try { getSystemService(WindowManager::class.java).removeView(v) } catch (_: Exception) {}
+    }
+
     // ---------- voice output ----------
 
     override fun onInit(status: Int) {
@@ -172,6 +216,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun finishTurn() {
         busy = false
+        hideOrb()
         main.postDelayed({ listenForWake() }, 400)
     }
 
@@ -217,6 +262,7 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
 
     private fun onWake() {
         stopWake()
+        showOrb()
         log("Wake word heard")
         speak(if (hindi) "जी, बोलिए" else "Yes?", "ack")
     }
@@ -239,9 +285,9 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             override fun onError(error: Int) { log("Didn't catch that (code $error)"); finishTurn() }
             override fun onReadyForSpeech(params: Bundle?) { updateNotif("Listening to you…") }
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) { orb?.level = (rmsdB / 10f).coerceIn(0f, 1f) }
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { updateNotif("Thinking…") }
+            override fun onEndOfSpeech() { orb?.level = 0f; updateNotif("Thinking…") }
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
@@ -304,5 +350,33 @@ class JarvisService : Service(), TextToSpeech.OnInitListener {
             }
         }
         return null
+    }
+}
+
+/** Glowing blue orb: it pulses on its own and grows with your voice. */
+private class OrbView(context: Context) : View(context) {
+    var level = 0f
+    private var phase = 0f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 1200
+        repeatCount = ValueAnimator.INFINITE
+        repeatMode = ValueAnimator.REVERSE
+        addUpdateListener { phase = it.animatedValue as Float; invalidate() }
+    }
+
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); anim.start() }
+    override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = cx * (0.55f + 0.15f * phase + 0.3f * level)
+        paint.shader = RadialGradient(
+            cx, cy, r,
+            intArrayOf(Color.WHITE, Color.rgb(0, 190, 255), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, r, paint)
     }
 }
