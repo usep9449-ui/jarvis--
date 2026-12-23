@@ -30,19 +30,25 @@ class Brain(private val apiKey: String, private val model: String) {
                 JSONObject().put("responseMimeType", "application/json").put("temperature", 0.4)
             )
 
-        val conn = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-            .openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.connectTimeout = 15000
-        conn.readTimeout = 40000
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("x-goog-api-key", apiKey)
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        // If one model is over its limit or busy, try a lighter one.
+        var code = 0
+        var raw = ""
+        for (m in listOf(model, "gemini-flash-lite-latest").distinct()) {
+            val conn = URL("https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent")
+                .openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15000
+            conn.readTimeout = 40000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("x-goog-api-key", apiKey)
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val raw = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            raw = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code != 429 && code != 503) break
+        }
         if (code !in 200..299) throw RuntimeException("Gemini $code: ${raw.take(300)}")
 
         val reply = JSONObject(raw)
